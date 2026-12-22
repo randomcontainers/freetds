@@ -1,0 +1,247 @@
+name: freetds
+title: FreeTDS
+summary: Runs SQL queries and copies tables on Microsoft SQL Server and Sybase ASE with tsql, bsqldb, freebcp, datacopy, defncopy and fisql.
+homepage: https://www.freetds.org/
+# FreeTDS's libraries, tsql, bsqldb, freebcp and datacopy are under the GNU
+# Library GPL version 2 or later. defncopy and fisql are under the GPL version
+# 2 or later. tsql and fisql link the distro's readline, which is under the
+# GPL version 3 or later. Compiled into every tool: a UTF-8 decoder (MIT),
+# OpenBSD's readpassphrase (ISC) and an MD5 implementation (public domain).
+license: GPL-2.0-or-later AND LGPL-2.0-or-later AND GPL-3.0-or-later AND MIT AND ISC AND LicenseRef-Public-Domain
+source-release: true
+upstream:
+  source: github-release
+  repository: FreeTDS/freetds
+  # Release tags look like v1.6.5, and v1.6 for the first release of a
+  # series. Tags of release candidates do not match.
+  tag-pattern: '^v(\d+\.\d+(?:\.\d+)?)$'
+  version-template: '{1}'
+  versioning: semver
+  version: 1.6.5
+  # Fix releases often follow a release within days: 1.6.2, 1.6.3 and 1.6.5
+  # came out in one week. They can fix security bugs, so the wait stays short.
+  cooldown: 72h
+  interval: 7d
+  # FreeTDS publishes no SHA-256 checksums or signatures. The hash is the
+  # digest GitHub records for the release asset.
+  artifact:
+    url: https://github.com/FreeTDS/freetds/releases/download/v{version}/freetds-{version}.tar.bz2
+    sha256: 503b357ccc3fd7ed1531c0b658f92d248e54906098eeab6f3f231adab1c232d5
+image:
+  entrypoint: [tsql]
+  cmd: [-C]
+test:
+  - |
+    tsql -C > settings.txt
+    sed 's/^ *//' settings.txt > settings.trimmed
+    for want in "Version: freetds v$VERSION" 'freetds.conf directory: /usr/local/etc' 'iconv library: yes' \
+      'TDS version: auto' 'unixodbc: no' 'Kerberos: yes' 'OpenSSL: yes' 'GnuTLS: no'; do
+      grep -Fqx "$want" settings.trimmed || { echo "tsql -C does not print '$want':" >&2; cat settings.txt >&2; exit 1; }
+    done
+    rc=0
+    freebcp t out t.txt -c -v > freebcp.txt 2>&1 || rc=$?
+    if [ "$rc" != 1 ] || ! grep -Fqx "freebcp version freetds v$VERSION" freebcp.txt; then
+      echo "freebcp -v exited with $rc:" >&2; cat freebcp.txt >&2; exit 1
+    fi
+    for tool in bsqldb datacopy defncopy fisql; do
+      rc=0
+      "$tool" -? > "$tool.txt" 2>&1 < /dev/null || rc=$?
+      if [ "$rc" = 0 ] || [ "$rc" -gt 125 ] || ! grep -Eq "^usage: +$tool" "$tool.txt"; then
+        echo "$tool -? exited with $rc:" >&2; cat "$tool.txt" >&2; exit 1
+      fi
+    done
+    # TDSDUMPCONFIG logs which files were read and what they set. Nothing
+    # listens on port 14339, so every connection is refused.
+    printf '[global]\n\ttds version = 7.4\n[mssql]\n\thost = 127.0.0.1\n\tport = 14339\n\tdatabase = sales\n' > freetds.conf
+    printf 'Error 20009 (severity 9):\n\tUnable to connect: TDS server is unavailable or does not exist\n\tOS error 111, "Connection refused"\nThere was a problem connecting to the server\n' > refused.want
+    refused() {
+      if tsql -o q -U sa -P secret "$@" > out.txt 2> refused.txt < /dev/null; then echo "tsql $* succeeded" >&2; exit 1; fi
+      cmp refused.want refused.txt || { echo "tsql $* printed:" >&2; cat refused.txt >&2; exit 1; }
+    }
+    logged() {
+      grep -Fq -- "$2" "$1" || { echo "$1 has no '$2':" >&2; cat "$1" >&2; exit 1; }
+    }
+    export TDSDUMPCONFIG=env.log
+    FREETDSCONF=/work/freetds.conf refused -S mssql
+    logged env.log "Found conf file '/work/freetds.conf' (from \$FREETDSCONF)."
+    for want in 'server_host_name = 127.0.0.1' 'port = 14339' 'major_version = 7' 'minor_version = 4' 'database = sales'; do
+      logged env.log " $want"
+    done
+    export TDSDUMPCONFIG=default.log
+    refused -S 127.0.0.1:14339
+    logged default.log "Found conf file '/usr/local/etc/freetds.conf' (default)."
+    logged default.log ' port = 14339'
+  - |
+    # A scripted SQL Server on 127.0.0.1:14330, run by perl (Ubuntu) or busybox
+    # nc (Alpine). It answers each TDS 7.4 packet by its type and the text in
+    # it, and logs what it was sent. hex writes bytes, u16 UTF-16 text.
+    hex() { for b in "$@"; do printf '%b' "\\0$(printf %o "0x$b")"; done; }
+    u16() { s=$1; while [ -n "$s" ]; do printf '%s\000' "${s%"${s#?}"}"; s=${s#?}; done; }
+    packet() {
+      n=$(($(wc -c < body) + 8))
+      { hex 04 01 "$(printf %x $((n / 256)))" "$(printf %x $((n % 256)))" 00 33 01 00; cat body; } > "$1"
+    }
+    done3() { hex fd 10 00 c1 00 03 00 00 00 00 00 00 00; }
+    # PRELOGIN: version 16.0, encryption not supported, no MARS.
+    hex 00 00 10 00 06 01 00 16 00 01 04 00 17 00 01 ff 10 00 10 00 00 00 02 00 > body
+    packet prelogin.bin
+    # LOGINACK for TDS 7.4, then DONE.
+    { hex ad 32 00 01 74 00 00 04 14; u16 'Microsoft SQL Server'; hex 10 00 10 00; done3; } > body
+    packet login.bin
+    # ERROR 18456, severity 14, state 1, from server db1, line 1.
+    m="Login failed for user 'eve'."
+    {
+      hex aa "$(printf %x $((20 + 2 * ${#m})))" 00 18 48 00 00 01 0e "$(printf %x ${#m})" 00; u16 "$m"
+      hex 03; u16 db1; hex 00 01 00 00 00 fd 02 00 00 00 00 00 00 00 00 00 00 00
+    } > body
+    packet failed.bin
+    done3 > body
+    packet done.bin
+    # Columns id int and name nvarchar(30), then the rows 1 Ada, 2 Zoë, 3 NULL.
+    {
+      hex 81 02 00 00 00 00 00 00 00 38 02; u16 id
+      hex 00 00 00 00 01 00 e7 3c 00 09 04 d0 00 34 04; u16 name
+    } > columns
+    { cat columns; done3; } > body
+    packet columns.bin
+    {
+      cat columns; hex d1 01 00 00 00 06 00; u16 Ada
+      hex d1 02 00 00 00 06 00; u16 Zo; hex eb 00 d1 03 00 00 00 ff ff; done3
+    } > body
+    packet rows.bin
+    cat > serve.sh <<'EOF'
+    while head=$(dd bs=1 count=8 2> /dev/null | od -An -v -tx1) && [ -n "$head" ]; do
+      # shellcheck disable=SC2086
+      set -- $head
+      dd bs=1 count=$((0x$3$4 - 8)) of="packet.$$" 2> /dev/null
+      text=$(tr -cd '[:print:]' < "packet.$$")
+      echo "$1 $text" >> requests.log
+      case "$1 $text" in
+        12*) cat prelogin.bin ;;
+        10*eve*) cat failed.bin ;;
+        10*) cat login.bin ;;
+        01*FMTONLY*) cat columns.bin ;;
+        01*'from t'*) cat rows.bin ;;
+        07*) mv "packet.$$" bulk.bin; cat done.bin ;;
+        *) cat done.bin ;;
+      esac
+    done
+    EOF
+    cat > start.sh <<'EOF'
+    if command -v perl > /dev/null; then
+      perl -MIO::Socket::INET -e '
+        my $s = IO::Socket::INET->new(LocalAddr => "127.0.0.1", LocalPort => 14330, Listen => 5, ReuseAddr => 1) or die "listen: $@\n";
+        $SIG{CHLD} = "IGNORE";
+        while (my $c = $s->accept) {
+          if (!fork) {
+            open(STDIN, "<&", $c) or die "stdin: $!\n";
+            open(STDOUT, ">&", $c) or die "stdout: $!\n";
+            exec "sh", "serve.sh";
+          }
+          close $c;
+        }' &
+    else
+      nc -lk -s 127.0.0.1 -p 14330 -e sh serve.sh &
+    fi
+    server=$!
+    i=0
+    until grep -q ' 0100007F:37FA 00000000:0000 0A ' /proc/net/tcp; do
+      i=$((i + 1))
+      test "$i" -le 100 || { echo 'nothing listens on 127.0.0.1:14330' >&2; exit 1; }
+      sleep 0.1
+    done
+    EOF
+  - |
+    # The tools against the scripted server. This shows that they log in, send
+    # a query and read a result over TDS 7.4, not that they work with a real
+    # SQL Server.
+    server=
+    # shellcheck disable=SC1091
+    . ./start.sh
+    for s in mssql:request secure:require; do
+      printf '[%s]\n\thost = 127.0.0.1\n\tport = 14330\n\ttds version = 7.4\n\tencryption = %s\n' "${s%:*}" "${s#*:}"
+    done > freetds.conf
+    export FREETDSCONF=/work/freetds.conf
+    fail() { echo "$1" >&2; shift; cat "$@" >&2; exit 1; }
+    printf 'id\tname\n1\tAda\n2\tZoë\n3\tNULL\n' > rows.want
+    printf 'select id, name from t\ngo\n' | tsql -S mssql -U sa -P secret -o q > rows.txt 2> tsql.err \
+      || fail "tsql exited with $?:" rows.txt tsql.err requests.log
+    cmp rows.want rows.txt || fail 'tsql printed:' rows.txt tsql.err
+    grep -q '^10 .*sa.*TSQL' requests.log || fail 'no login as sa from TSQL:' requests.log
+    if grep -q secret requests.log; then fail 'the password is in the login packet as plain text:' requests.log; fi
+    if tsql -S mssql -U eve -P wrong -o q > eve.txt 2>&1 < /dev/null; then fail 'a refused login gave exit code 0:' eve.txt; fi
+    grep -Fq "Msg 18456 (severity 14, state 1) from db1 Line 1:" eve.txt || fail 'tsql printed for a refused login:' eve.txt
+    grep -Fq "Login failed for user 'eve'." eve.txt || fail 'tsql printed for a refused login:' eve.txt
+    # The server offers no encryption, so the client must stop before it sends
+    # the login packet.
+    : > requests.log
+    if tsql -S secure -U sa -P secret -o q > secure.txt 2>&1 < /dev/null; then
+      fail 'encryption = require accepted a server without encryption:' secure.txt
+    fi
+    grep -q '^12 ' requests.log || fail 'no PRELOGIN packet:' requests.log secure.txt
+    if grep -q '^10 ' requests.log; then fail 'a login packet was sent without encryption:' requests.log; fi
+    # -q leaves out the column names and the row counts.
+    printf '1,Ada\n2,Zoë\n3,NULL\n' > csv.want
+    echo 'select id, name from t' | bsqldb -S mssql -U sa -P secret -t , -q > rows.csv 2> bsqldb.err \
+      || fail "bsqldb exited with $?:" rows.csv bsqldb.err
+    cmp csv.want rows.csv || fail 'bsqldb printed:' rows.csv bsqldb.err
+    printf '1\tAda\n2\tZoë\n3\t\n' > table.want
+    freebcp 'select id, name from t' queryout table.txt -c -S mssql -U sa -P secret > out.log 2>&1 \
+      || fail "freebcp queryout exited with $?:" out.log
+    cmp table.want table.txt || fail 'freebcp queryout wrote:' table.txt out.log
+    freebcp t in table.txt -c -S 127.0.0.1:14330 -U sa -P secret > in.log 2>&1 || fail "freebcp in exited with $?:" in.log
+    grep -Fxq '3 rows copied.' in.log || fail 'freebcp in printed:' in.log
+    grep -Fq 'insert bulk t ([id] INT, [name] NVARCHAR(30)' requests.log || fail 'no insert bulk statement:' requests.log
+    kill "$server"
+    # The three rows of the bulk load, as sent to the server.
+    od -An -v -tx1 bulk.bin | tr -d ' \n' > bulk.hex
+    grep -q 'd1010000000600410064006100d10200000006005a006f00eb00d103000000ffff' bulk.hex || fail 'the bulk load sent:' bulk.hex
+  - |
+    # TDS 8.0 (encryption = strict) starts with a TLS handshake. The scripted
+    # server gets TLS from the openssl command, which only the Ubuntu image has.
+    command -v openssl > /dev/null || exit 0
+    openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 2 -subj /CN=db1 \
+      -addext subjectAltName=IP:127.0.0.1 -keyout key.pem -out cert.pem 2> req.log || { cat req.log >&2; exit 1; }
+    for s in trusted:/work/cert.pem untrusted:system; do
+      printf '[%s]\n\thost = 127.0.0.1\n\tport = 14331\n\tencryption = strict\n\tca file = %s\n' "${s%%:*}" "${s#*:}"
+    done > tls.conf
+    export FREETDSCONF=/work/tls.conf
+    mkfifo to from
+    # Runs tsql for the section $1 against a server that takes one connection.
+    query() {
+      : > requests.log
+      sh serve.sh < to > from &
+      openssl s_server -accept 127.0.0.1:14331 -naccept 1 -cert cert.pem -key key.pem -alpn tds/8.0 -quiet \
+        > to < from 2> s_server.log &
+      tls=$!
+      i=0
+      until grep -q ' 0100007F:37FB 00000000:0000 0A ' /proc/net/tcp; do
+        i=$((i + 1))
+        test "$i" -le 100 || { echo 'nothing listens on 127.0.0.1:14331' >&2; cat s_server.log >&2; exit 1; }
+        sleep 0.1
+      done
+      rc=0
+      printf 'select id, name from t\ngo\n' | timeout 60 tsql -S "$1" -U sa -P secret -o q > "$1.txt" 2> "$1.err" || rc=$?
+      kill "$tls" 2> /dev/null || true
+      wait
+    }
+    query trusted
+    if [ "$rc" != 0 ] || ! cmp rows.want trusted.txt; then
+      echo "tsql over TLS exited with $rc:" >&2; cat trusted.txt trusted.err s_server.log requests.log >&2; exit 1
+    fi
+    query untrusted
+    if [ "$rc" != 1 ] || grep -q '^10 ' requests.log; then
+      echo "tsql exited with $rc for a certificate it cannot verify:" >&2
+      cat untrusted.txt untrusted.err s_server.log requests.log >&2; exit 1
+    fi
+examples:
+  - title: Open a SQL prompt on a SQL Server
+    command: docker run --rm -it ghcr.io/randomcontainers/freetds -H <server> -p 1433 -U <user>
+  - title: Run a query and print the rows as comma-separated values
+    command: echo 'select name from sys.databases' | docker run --rm -i --entrypoint bsqldb ghcr.io/randomcontainers/freetds -S <server>:1433 -U <user> -P <password> -t , -q
+  - title: Export a table to a tab-separated file in the current directory
+    command: docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/work" --entrypoint freebcp ghcr.io/randomcontainers/freetds <database>.dbo.<table> out table.txt -c -S <server>:1433 -U <user> -P <password>
+  - title: Load a tab-separated file into a table
+    command: docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/work" --entrypoint freebcp ghcr.io/randomcontainers/freetds <database>.dbo.<table> in table.txt -c -S <server>:1433 -U <user> -P <password>
+  - title: Connect to a server defined in freetds.conf in the current directory
+    command: docker run --rm -it --user "$(id -u):$(id -g)" -v "$PWD:/work" -e FREETDSCONF=/work/freetds.conf ghcr.io/randomcontainers/freetds -S <name> -U <user>
