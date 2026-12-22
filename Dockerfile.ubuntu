@@ -1,0 +1,138 @@
+# syntax=docker/dockerfile:1.27.0@sha256:bde3983e9c939224420ddaf6b784cc30e09b035a4dea01f581230c50809f372e
+# check=error=true
+
+ARG BASE_IMAGE=ubuntu:26.04
+
+FROM ${BASE_IMAGE} AS build
+ARG DEBIAN_FRONTEND=noninteractive
+SHELL ["/bin/bash", "-euo", "pipefail", "-c"]
+# The base image's own packages are recorded first so they can be left out of
+# runtime-deps.
+RUN dpkg-query -W -f '${Package}\n' | LC_ALL=C sort -u > /tmp/base-packages; \
+    apt-get update; \
+    apt-get install -y --no-install-recommends \
+      build-essential \
+      bzip2 \
+      libkrb5-dev \
+      libreadline-dev \
+      libssl-dev \
+      pkgconf; \
+    rm -rf /var/lib/apt/lists/*
+
+ARG VERSION
+ARG SOURCE_SHA256
+ADD --checksum=sha256:${SOURCE_SHA256} https://github.com/FreeTDS/freetds/releases/download/v${VERSION}/freetds-${VERSION}.tar.bz2 /src/freetds.tar.bz2
+WORKDIR /src/freetds
+# --disable-shared puts FreeTDS's own libraries into each tool. Not built:
+# the ODBC driver and bsqlodbc, which need unixODBC, the tdspool connection
+# pool and the server library. The osql script, which needs unixODBC's isql,
+# is not installed. freetds.conf and locales.conf go to /usr/local/etc, where
+# the tools look for them.
+ARG JOBS
+RUN tar -xjf /src/freetds.tar.bz2 --strip-components=1; \
+    set -- \
+      --prefix=/usr/local \
+      --sysconfdir=/usr/local/etc \
+      --disable-shared \
+      --with-openssl=/usr \
+      --enable-krb5 \
+      --disable-odbc \
+      --disable-server \
+      --disable-pool; \
+    echo "$*" > /tmp/configure-options; \
+    ./configure "$@"; \
+    make -j"${JOBS:-$(nproc)}"; \
+    install -d /out/usr/local/bin /out/usr/local/etc; \
+    for tool in tsql bsqldb freebcp datacopy defncopy fisql/fisql; do \
+      install -m 0755 -s "src/apps/$tool" /out/usr/local/bin/; \
+    done; \
+    install -m 0644 freetds.conf locales.conf /out/usr/local/etc/
+
+# FreeTDS's unit tests that need no database server.
+RUN make -C src/utils check; \
+    make -C src/replacements check; \
+    tests='addrinfo2str convert convert_bounds declarations file_stream numeric parsing portconf readconf sec_negotiate spn strftime tls'; \
+    make -C src/tds/unittests check TESTS="$tests" check_PROGRAMS="$tests" \
+      || { cat src/tds/unittests/test-suite.log >&2; exit 1; }
+
+# configure leaves out Kerberos and readline when it does not find them, so
+# the libraries each tool links are checked.
+RUN for tool in /out/usr/local/bin/*; do \
+      readelf -d "$tool" > /tmp/dynamic; \
+      libs='libssl.so libcrypto.so libgssapi_krb5.so'; \
+      case ${tool##*/} in tsql | fisql) libs="$libs libreadline.so" ;; esac; \
+      for lib in $libs; do \
+        grep -Fq "Shared library: [$lib" /tmp/dynamic \
+          || { cat /tmp/dynamic >&2; echo "${tool##*/} does not link $lib" >&2; exit 1; }; \
+      done; \
+    done; \
+    /out/usr/local/bin/tsql -C | sed 's/^ *//' > /tmp/settings; \
+    for want in "Version: freetds v${VERSION}" 'freetds.conf directory: /usr/local/etc' 'OpenSSL: yes' 'Kerberos: yes'; do \
+      grep -Fqx "$want" /tmp/settings \
+        || { cat /tmp/settings >&2; echo "tsql -C does not print '$want'" >&2; exit 1; }; \
+    done
+
+ARG BASE_IMAGE
+# runtime-deps lists the packages that own the libraries the tools load,
+# minus the base image's packages, plus the packages in runtime-deps.ubuntu.
+# COPYING.txt is the GPL version 2, for defncopy and fisql, and
+# COPYING_LIB.txt the GNU Library GPL version 2, for the rest of FreeTDS.
+# GPL-3 is the text of the GPL version 3, which covers readline. The notices
+# of the code under other terms are cut from its source files.
+RUN --mount=type=bind,source=runtime-deps.ubuntu,target=/tmp/runtime-deps.extra \
+    --mount=type=bind,source=licenses/GPL-3,target=/tmp/GPL-3 \
+    export LC_ALL=C; \
+    meta=/out/usr/local/share/randomcontainers/freetds; \
+    mkdir -p "$meta/licenses"; \
+    cp COPYING.txt COPYING_LIB.txt /tmp/GPL-3 "$meta/licenses/"; \
+    grep -q 'GNU GENERAL PUBLIC LICENSE' "$meta/licenses/COPYING.txt"; \
+    grep -q 'GNU LIBRARY GENERAL PUBLIC LICENSE' "$meta/licenses/COPYING_LIB.txt"; \
+    grep -q 'Version 3, 29 June 2007' "$meta/licenses/GPL-3"; \
+    for n in 'utils/bjoern-utf8.c:Bjoern Hoehrmann' 'replacements/readpassphrase.c:Todd C. Miller' 'utils/md5.c:Colin Plumb'; do \
+      file=${n%%:*}; \
+      awk -v name="${n#*:}" ' \
+        /^\/\*/ { text = ""; open = 1 } \
+        open { text = text $0 "\n" } \
+        open && /\*\// { open = 0; if (index(text, name)) { printf "%s", text; exit } } \
+      ' "src/$file" > "$meta/licenses/${file##*/}.txt"; \
+      test -s "$meta/licenses/${file##*/}.txt"; \
+    done; \
+    echo "${VERSION}" > "$meta/version"; \
+    printf '%s\n' \
+      "https://github.com/FreeTDS/freetds/releases/download/v${VERSION}/freetds-${VERSION}.tar.bz2" \
+      "https://github.com/randomcontainers/freetds/releases/tag/v${VERSION}" \
+      > "$meta/source"; \
+    { \
+      echo "base: ${BASE_IMAGE}"; \
+      echo "compiler: $(cc --version | sed -n 1p)"; \
+      echo "freetds: ${VERSION} sha256:${SOURCE_SHA256}"; \
+      echo "configure: $(cat /tmp/configure-options)"; \
+      for pc in openssl krb5-gssapi readline; do \
+        echo "${pc}: $(pkg-config --modversion "$pc")"; \
+      done; \
+    } > "$meta/buildinfo"; \
+    find /out/usr/local -type f -perm -u+x -print0 \
+      | xargs -0 ldd > /tmp/ldd 2>&1 || true; \
+    if grep 'not found' /tmp/ldd; then exit 1; fi; \
+    awk '$2 == "=>" && $3 ~ /^\// { print $3 }' /tmp/ldd | sort -u > /tmp/libs; \
+    test -s /tmp/libs; \
+    while read -r lib; do \
+      real="$(readlink -f "$lib")"; \
+      dpkg-query --search "*${real#/usr}"; \
+    done < /tmp/libs | cut -d: -f1 | sort -u | comm -23 - /tmp/base-packages > /tmp/elf-deps; \
+    sort -u /tmp/elf-deps /tmp/runtime-deps.extra > "$meta/runtime-deps"
+
+FROM ${BASE_IMAGE} AS slim
+ARG DEBIAN_FRONTEND=noninteractive
+RUN --mount=type=bind,from=build,source=/out/usr/local/share/randomcontainers/freetds/runtime-deps,target=/tmp/runtime-deps \
+    set -eu; \
+    apt-get update; \
+    xargs apt-get install -y --no-install-recommends ca-certificates tini tzdata < /tmp/runtime-deps; \
+    rm -rf /var/lib/apt/lists/*; \
+    install -d -m 1777 /work /cache
+COPY --link --from=build /out/usr/local/ /usr/local/
+ENV LANG=C.UTF-8 XDG_CACHE_HOME=/cache
+WORKDIR /work
+USER 1000:1000
+ENTRYPOINT ["tini", "--", "tsql"]
+CMD ["-C"]
